@@ -1321,12 +1321,12 @@ class Overlay:
                  font=FONT_TINY, anchor="w", padx=14).pack(fill="x")
         mic_frame = tk.Frame(inner, bg=PANEL_BG)
         mic_frame.pack(fill="x", padx=8, pady=(4, 12))
-        current_dev = self.config.get("microphone_device")
         try:
             devices = self.devices_provider()
         except Exception as exc:
             devices = []
             print(f"[warn] Could not list microphones: {exc}")
+        current_dev = self.config.get("microphone_device")  # after the reload
         for index, name in [(None, "Défaut système")] + devices:
             label = name if len(name) <= 38 else name[:37] + "…"
             self._mic_row(mic_frame, label, current_dev == index,

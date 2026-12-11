@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -57,11 +58,29 @@ RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
 
 def ensure_single_instance():
-    """Exits quietly if another instance already holds the named mutex."""
-    ctypes.windll.kernel32.CreateMutexW(None, False, "DicteeLocale_SingleInstance")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        print("[info] Already running (check the tray icon). Exiting.")
-        sys.exit(0)
+    """Exits quietly if another instance already holds the named mutex.
+
+    Started with --restart (tray menu « Redémarrer »), it first waits up to
+    15 s for the previous instance to finish quitting.
+    """
+    kernel32 = ctypes.windll.kernel32
+    tries = 30 if "--restart" in sys.argv else 1
+    for attempt in range(tries):
+        handle = kernel32.CreateMutexW(None, False, "DicteeLocale_SingleInstance")
+        if kernel32.GetLastError() != 183:  # ERROR_ALREADY_EXISTS
+            return
+        kernel32.CloseHandle(handle)
+        if attempt + 1 < tries:
+            time.sleep(0.5)
+    print("[info] Already running (check the tray icon). Exiting.")
+    sys.exit(0)
+
+
+def relaunch_command():
+    """Command that starts a fresh instance, for the tray's « Redémarrer »."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--restart"]
+    return [sys.executable, str(Path(__file__).resolve()), "--restart"]
 
 
 class TimestampedLog:
@@ -302,7 +321,12 @@ class Recorder:
             device=self.device,
             callback=self._callback,
         )
-        self._stream.start()
+        try:
+            self._stream.start()
+        except sd.PortAudioError:
+            self._stream.close()
+            self._stream = None
+            raise
 
     def switch_device(self, device):
         """Applies a new input device immediately, even mid-recording.
@@ -744,14 +768,36 @@ def list_input_devices():
     return result
 
 
+def refresh_audio_devices():
+    """PortAudio reads the device list once; reload it so a mic that
+    reconnected (new index, new name) is seen. Only call with no stream open."""
+    sd._terminate()
+    sd._initialize()
+
+
+def mic_key(name):
+    """Comparable form of a mic name. Windows renames a USB interface each
+    time it reconnects ('Input (SSL 2+…' → 'Input (6- SSL 2+…' → 'Input (3-
+    SSL 2+…', e.g. when Reaper resets it) and MME cuts names at 31 chars."""
+    return re.sub(r"\(\d+- ", "(", name.strip())
+
+
+def same_mic(a, b):
+    a, b = mic_key(a), mic_key(b)
+    return a.startswith(b) or b.startswith(a)
+
+
 def resolve_microphone(config):
     """Device index of the chosen mic, found by name first (indices change
     when USB devices come and go), or None for the system default."""
     name = config.get("microphone_name")
     if name:
-        for index, device_name in list_input_devices():
-            if device_name == name:
-                return index
+        for attempt in range(2):
+            for index, device_name in list_input_devices():
+                if same_mic(device_name, name):
+                    return index
+            if attempt == 0:
+                refresh_audio_devices()  # the mic may have reconnected
         print(f"[warn] Microphone '{name}' not found, using the default one.")
         return None
     index = config.get("microphone_device")
@@ -983,6 +1029,14 @@ def main():
         tray.stop()
         quit_event.set()  # the overlay's tick loop closes the tk mainloop
 
+    def restart_app(icon, item):
+        # The new instance waits for this one to release the single-instance
+        # mutex (--restart), so it can be started before we quit.
+        subprocess.Popen(relaunch_command(), cwd=str(APP_DIR),
+                         creationflags=subprocess.DETACHED_PROCESS)
+        print("[info] Restarting.")
+        quit_app(icon, item)
+
     tray.menu = pystray.Menu(
         pystray.MenuItem(f"Dictée locale — maintenir {hotkey}", None,
                          enabled=False),
@@ -1001,6 +1055,7 @@ def main():
         pystray.MenuItem("Effacer l'historique…", clear_history,
                          enabled=lambda item: store is not None),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Redémarrer", restart_app),
         pystray.MenuItem("Quitter", quit_app),
     )
 
@@ -1132,17 +1187,21 @@ def main():
             try:
                 recorder.start()
             except sd.PortAudioError as exc:
-                if recorder.device is None:
+                # The list may be stale (mic reconnected since): reload it,
+                # retry the chosen mic, then fall back to the default one.
+                print(f"[warn] Microphone failed ({exc}), reloading devices.")
+                refresh_audio_devices()
+                started = False
+                for device in dict.fromkeys((resolve_microphone(config), None)):
+                    recorder.device = device
+                    try:
+                        recorder.start()
+                        started = True
+                        break
+                    except sd.PortAudioError as exc2:
+                        exc = exc2
+                if not started:
                     print(f"[error] Could not start recording: {exc}")
-                    set_state("idle")
-                    return
-                print(f"[warn] Chosen microphone failed ({exc}), "
-                      f"using the default one.")
-                recorder.device = None
-                try:
-                    recorder.start()
-                except sd.PortAudioError as exc2:
-                    print(f"[error] Could not start recording: {exc2}")
                     set_state("idle")
                     return
         print("[rec ] Recording... release the hotkey to stop.")
@@ -1284,6 +1343,13 @@ def main():
     for review_key in ("enter", "esc"):
         keyboard.hook_key(review_key, on_review_key, suppress=True)
 
+    def devices_for_panel():
+        if recorder._stream is None:  # reloading would cut an open stream
+            refresh_audio_devices()
+            if config.get("microphone_name"):  # its index may have moved
+                config["microphone_device"] = resolve_microphone(config)
+        return list_input_devices()
+
     def on_microphone(index):
         names = dict(list_input_devices())
         config["microphone_name"] = names.get(index) if index is not None else None
@@ -1296,7 +1362,7 @@ def main():
     ui["root"] = root
     ui["review"] = ReviewBox(root)
     Overlay(root, levels, state, quit_event, config, save_config,
-            list_input_devices, on_microphone, last_transcript,
+            devices_for_panel, on_microphone, last_transcript,
             actions={"resend": resend, "cancel": cancel})
     tray.run_detached()
     threading.Thread(target=spark_scheduler, daemon=True).start()
